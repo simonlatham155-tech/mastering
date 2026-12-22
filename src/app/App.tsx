@@ -169,6 +169,8 @@ export default function App() {
   const realtimePlayerRef = useRef<RealtimeAudioPlayer | null>(null);
   const uploadGenRef = useRef(0);
   const waveformRenderGenRef = useRef(0);
+  // OfflineAudioContext rendering is not abortable. Keep physical preview jobs serial.
+  const waveformRenderTailRef = useRef<Promise<void>>(Promise.resolve());
   const waveformSkipTrimRerenderRef = useRef(false);
   const skipChainPreviewOnceRef = useRef(false);
   const waveformPreviewScheduleRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -279,6 +281,8 @@ export default function App() {
       options?: { exportQuality?: boolean }
     ) => {
     const generation = ++waveformRenderGenRef.current;
+    const uploadGeneration = uploadGenRef.current;
+    const isCurrent = () => generation === waveformRenderGenRef.current && uploadGeneration === uploadGenRef.current;
     setIsWaveformRendering(true);
     const exportQuality = options?.exportQuality ?? false;
 
@@ -286,10 +290,15 @@ export default function App() {
     const ceilingDBTP = limiterCeilingOverride ?? preset.ceiling;
     const trackDuration =
       originalBuffer?.duration ?? audioProcessor.getOriginalBuffer()?.duration ?? 0;
-    const previewSeconds = resolveWaveformPreviewSeconds(trackDuration);
+    // The waveform is a bounded visualisation; full-track audio plays in real time.
+    const previewSeconds = Math.min(resolveWaveformPreviewSeconds(trackDuration), exportQuality ? 60 : 30);
     const previewLabel = formatWaveformPreviewDuration(previewSeconds);
 
-    (async () => {
+    const render = async () => {
+      if (!isCurrent()) return;
+      const watchdog = setTimeout(() => {
+        if (isCurrent()) toast.info('Waveform render is delayed. No additional offline preview will start until this one settles.');
+      }, exportQuality ? 90_000 : 45_000);
       try {
         const previewResult = await renderWaveformPreviewWithAutoStaging(
           settings,
@@ -306,9 +315,10 @@ export default function App() {
             quality: exportQuality ? 'export' : 'preview',
             preserveMultiband: true,
             maxSeconds: previewSeconds,
+            isCurrent,
           }
         );
-        if (generation !== waveformRenderGenRef.current) return;
+        if (!isCurrent()) return;
         setProcessedBuffer(previewResult.buffer);
 
         const original = originalBuffer ?? audioProcessor.getOriginalBuffer();
@@ -337,15 +347,17 @@ export default function App() {
           );
         }
       } catch (err) {
-        if (generation !== waveformRenderGenRef.current) return;
+        if (!isCurrent()) return;
         console.warn('Waveform preview failed (non-critical):', err);
         setProcessedBuffer(null);
       } finally {
-        if (generation === waveformRenderGenRef.current) {
-          setIsWaveformRendering(false);
-        }
+        clearTimeout(watchdog);
+        if (isCurrent()) setIsWaveformRendering(false);
       }
-    })();
+    };
+    // Stale queued work exits before allocating any DSP resources. A timeout
+    // must not release this tail while a native render is still running.
+    waveformRenderTailRef.current = waveformRenderTailRef.current.then(render, render);
   },
   [
     exportPreset,
@@ -373,8 +385,10 @@ export default function App() {
         return;
       }
 
+      const uploadGeneration = uploadGenRef.current;
       waveformPreviewScheduleRef.current = setTimeout(() => {
         waveformPreviewScheduleRef.current = null;
+        if (uploadGeneration !== uploadGenRef.current) return;
         startWaveformPreviewRender(settings, options);
       }, 750);
     },
@@ -1110,6 +1124,12 @@ export default function App() {
 
   const handleFileSelect = async (file: File) => {
     uploadGenRef.current += 1;
+    waveformRenderGenRef.current += 1;
+    setIsWaveformRendering(false);
+    if (waveformPreviewScheduleRef.current) {
+      clearTimeout(waveformPreviewScheduleRef.current);
+      waveformPreviewScheduleRef.current = null;
+    }
     setCircuitDrive(50);
     setRecommendedCircuitDrive(null);
     setLogicMode('dynamics');
@@ -1440,9 +1460,9 @@ export default function App() {
       rackStages,
     });
     toast.info(`Rendering HQ waveform preview (export quality, first ${formatWaveformPreviewDuration(
-      resolveWaveformPreviewSeconds(
+      Math.min(60, resolveWaveformPreviewSeconds(
         originalBuffer?.duration ?? audioProcessor.getOriginalBuffer()?.duration ?? 0
-      )
+      ))
     )})…`);
     scheduleWaveformPreviewRender(buildAppProcessingSettings(ctx), {
       exportQuality: true,
