@@ -652,7 +652,8 @@ export class AudioProcessor {
     sslGlue?: 'auto' | 'gentle' | 'firm',
     quality: QualityMode = 'preview'
   ): Promise<AudioBuffer> {
-    if (!this.audioBuffer) {
+    const audioBuffer = this.audioBuffer;
+    if (!audioBuffer) {
       throw new Error('No audio buffer loaded');
     }
 
@@ -670,12 +671,12 @@ export class AudioProcessor {
     const useMinimalMaster = false; // Simplified for preview
 
     // Calculate chunk boundaries
-    const sampleRate = this.audioBuffer.sampleRate;
+    const sampleRate = audioBuffer.sampleRate;
     const processStartSample = Math.floor(chunkOffset * sampleRate);
-    const maxStartSample = Math.max(0, this.audioBuffer.length - (chunkDuration * sampleRate));
+    const maxStartSample = Math.max(0, audioBuffer.length - (chunkDuration * sampleRate));
     const clampedStartSample = Math.min(processStartSample, maxStartSample);
     
-    const samplesRemaining = this.audioBuffer.length - clampedStartSample;
+    const samplesRemaining = audioBuffer.length - clampedStartSample;
     const processLength = Math.min(chunkDuration * sampleRate, samplesRemaining);
 
     // Create OfflineAudioContext for chunk
@@ -706,13 +707,13 @@ export class AudioProcessor {
     // Extract chunk
     const chunkBuffer = offlineContext.createBuffer(2, processLength, sampleRate);
     
-    if (this.audioBuffer.numberOfChannels === 1) {
-      const monoData = this.audioBuffer.getChannelData(0).slice(clampedStartSample, clampedStartSample + processLength);
+    if (audioBuffer.numberOfChannels === 1) {
+      const monoData = audioBuffer.getChannelData(0).slice(clampedStartSample, clampedStartSample + processLength);
       chunkBuffer.copyToChannel(monoData, 0);
       chunkBuffer.copyToChannel(monoData, 1);
     } else {
-      const leftData = this.audioBuffer.getChannelData(0).slice(clampedStartSample, clampedStartSample + processLength);
-      const rightData = this.audioBuffer.getChannelData(1).slice(clampedStartSample, clampedStartSample + processLength);
+      const leftData = audioBuffer.getChannelData(0).slice(clampedStartSample, clampedStartSample + processLength);
+      const rightData = audioBuffer.getChannelData(1).slice(clampedStartSample, clampedStartSample + processLength);
       chunkBuffer.copyToChannel(leftData, 0);
       chunkBuffer.copyToChannel(rightData, 1);
     }
@@ -727,16 +728,12 @@ export class AudioProcessor {
 
     // Start and render
     source.start(0);
-    const renderedBuffer = await offlineContext.startRendering();
-
-    // Dispose chain
-    chain.dispose();
-
-    return alignRenderedAudioBuffer(
-      renderedBuffer,
-      chain.latencySamples,
-      processLength
-    );
+    try {
+      const renderedBuffer = await offlineContext.startRendering();
+      return alignRenderedAudioBuffer(renderedBuffer, chain.latencySamples, processLength);
+    } finally {
+      chain.dispose();
+    }
   }
 
   /**
@@ -794,11 +791,14 @@ export class AudioProcessor {
       sslGlue,
       quality
     );
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      setTimeout(() => reject(new Error('Waveform preview timed out')), timeoutMs);
-    });
-
-    return Promise.race([renderPromise, timeoutPromise]);
+    // OfflineAudioContext has no abort API. A timeout must not falsely signal
+    // completion and permit a second heavy preview render to overlap it.
+    const watchdog = setTimeout(() => console.warn('Waveform preview render delayed'), timeoutMs);
+    try {
+      return await renderPromise;
+    } finally {
+      clearTimeout(watchdog);
+    }
   }
 
   // ============================================================================
