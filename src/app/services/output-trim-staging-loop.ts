@@ -21,6 +21,8 @@ export interface OutputTrimStagingLoopOptions {
   maxIterations?: number;
   renderWithTrim: (outputTrimDB: number) => Promise<AudioBuffer>;
   logPrefix?: string;
+  /** Optional preview-generation guard. Never interrupts native DSP in flight. */
+  isCurrent?: () => boolean;
 }
 
 export interface OutputTrimStagingLoopResult {
@@ -47,7 +49,11 @@ export async function runOutputTrimStagingLoop(
     maxIterations = DEFAULT_MAX_STAGING_ITERATIONS,
     renderWithTrim,
     logPrefix = 'Auto-stage',
+    isCurrent,
   } = options;
+  const assertCurrent = () => {
+    if (isCurrent && !isCurrent()) throw new Error('Render superseded');
+  };
 
   let outputTrimDB = clampOutputTrimDB(initialOutputTrimDB);
   let buffer: AudioBuffer | null = null;
@@ -57,12 +63,15 @@ export async function runOutputTrimStagingLoop(
   const maxPasses = autoStage ? maxIterations : 1;
 
   for (let pass = 0; pass < maxPasses; pass++) {
+    assertCurrent();
     iterations = pass + 1;
 
     buffer = await renderWithTrim(outputTrimDB);
-
+    assertCurrent();
     const lufs = await measureBufferLoudness(buffer);
+    assertCurrent();
     const peaks = await measureBufferTruePeak(buffer, ceilingDBTP);
+    assertCurrent();
     report = buildExportQualityReport(
       lufs,
       peaks,
@@ -71,7 +80,8 @@ export async function runOutputTrimStagingLoop(
       toleranceLU
     );
 
-    if (!autoStage || report.onTarget) {
+    // Never publish a proposed trim that was not used in an actual render.
+    if (!autoStage || report.onTarget || pass + 1 >= maxPasses) {
       break;
     }
 
