@@ -5,6 +5,7 @@ import { resolveWaveformPreviewSeconds } from '../utils/waveform-preview-duratio
 import { resolveLoudnessDrive } from './loudness-drive';
 import { getMasteringSourceAnalysis } from './mastering-source-analysis';
 import { getGenrePreset } from '../data/genre-presets';
+import { clampOutputTrimDB } from '../utils/auto-staging';
 
 /** Fewer passes than export — preview window is capped for render time. */
 export const WAVEFORM_PREVIEW_MAX_STAGING_ITERATIONS = 3;
@@ -21,6 +22,7 @@ export interface WaveformPreviewStagingOptions {
   maxSeconds?: number;
   quality?: 'preview' | 'export';
   preserveMultiband?: boolean;
+  isCurrent?: () => boolean;
 }
 
 export interface WaveformPreviewStagingResult {
@@ -54,6 +56,7 @@ export async function renderWaveformPreviewWithAutoStaging(
     maxSeconds,
     quality = 'preview',
     preserveMultiband = false,
+    isCurrent,
   } = options;
 
   const previewSeconds =
@@ -68,9 +71,27 @@ export async function renderWaveformPreviewWithAutoStaging(
     style,
     logicMode: settings.logicMode,
   });
-  const drivenInputTrimDB = clampMasteringInputDB(
-    (inputTrimDB ?? 0) + drivePlan.preLimiterDriveDB
+  // Ordinary waveform should follow live input trim; only HQ simulates the
+  // export drive policy, including when final output auto-staging is disabled.
+  const loudnessDriveDB = quality === 'export' ? drivePlan.preLimiterDriveDB : 0;
+  const drivenInputTrimDB = quality === 'export'
+    ? clampMasteringInputDB((inputTrimDB ?? 0) + loudnessDriveDB)
+    : inputTrimDB;
+  const renderWithTrim = (outputTrimDB: number) => audioProcessor.renderWaveformPreview(
+    settings, drivenInputTrimDB, previewSeconds, limiterCeilingOverride,
+    outputTrimDB, sslGlue, { quality, preserveMultiband }
   );
+  const assertCurrent = () => {
+    if (isCurrent && !isCurrent()) throw new Error('Waveform preview superseded');
+  };
+  assertCurrent();
+  // Non-staging waveform visualisation does not need two more full meter renders.
+  if (!autoStage) {
+    const outputTrimDB = clampOutputTrimDB(initialOutputTrimDB);
+    const buffer = await renderWithTrim(outputTrimDB);
+    assertCurrent();
+    return { buffer, outputTrimDB, staged: false, iterations: 1, loudnessDriveDB };
+  }
 
   const result = await runOutputTrimStagingLoop({
     initialOutputTrimDB,
@@ -79,16 +100,8 @@ export async function renderWaveformPreviewWithAutoStaging(
     autoStage,
     maxIterations: WAVEFORM_PREVIEW_MAX_STAGING_ITERATIONS,
     logPrefix: quality === 'export' ? 'HQ waveform stage' : 'Waveform preview stage',
-    renderWithTrim: (outputTrimDB) =>
-      audioProcessor.renderWaveformPreview(
-        settings,
-        drivenInputTrimDB,
-        previewSeconds,
-        limiterCeilingOverride,
-        outputTrimDB,
-        sslGlue,
-        { quality, preserveMultiband }
-      ),
+    renderWithTrim,
+    isCurrent,
   });
 
   return {
@@ -96,6 +109,6 @@ export async function renderWaveformPreviewWithAutoStaging(
     outputTrimDB: result.outputTrimDB,
     staged: result.staged,
     iterations: result.iterations,
-    loudnessDriveDB: drivePlan.preLimiterDriveDB,
+    loudnessDriveDB,
   };
 }
